@@ -15,7 +15,7 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -o main .
 
 # Final Stage
-FROM alpine:3.24
+FROM alpine:3.25
 LABEL org.opencontainers.image.authors="github.com/xquai"
 
 WORKDIR /app
