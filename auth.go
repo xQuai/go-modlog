@@ -157,6 +157,18 @@ func (m *TokenManager) Refresh(ctx context.Context) error {
 	return m.refreshOrReauth(ctx)
 }
 
+// RefreshIfStale refreshes the token after twitch rejected the access token stale.
+// If the token was replaced meanwhile (by another refresh or a new authorization), nothing is done,
+// so callers which waited for a running device code flow do not refresh again.
+func (m *TokenManager) RefreshIfStale(ctx context.Context, stale string) error {
+	m.authMu.Lock()
+	defer m.authMu.Unlock()
+	if m.AccessToken() != stale {
+		return nil
+	}
+	return m.refreshOrReauth(ctx)
+}
+
 // Reauth forces a new authorization via device code flow
 func (m *TokenManager) Reauth(ctx context.Context) error {
 	m.authMu.Lock()
