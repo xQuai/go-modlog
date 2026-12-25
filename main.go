@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log"
 	"os"
@@ -19,6 +20,9 @@ var (
 	configPath = os.Getenv("CONFIG_PATH")
 	debug      = strings.EqualFold(os.Getenv("LOG_LEVEL"), "debug")
 )
+
+// Twitch EventSub endpoint (variable so tests can point it to a fake server)
+var twitchSubscribeURL = "https://api.twitch.tv/helix/eventsub/subscriptions"
 
 const (
 	reconnectMaxBackoff = time.Minute
@@ -117,7 +121,9 @@ func connectEventSub(ctx context.Context, tokens *TokenManager, sender *DiscordS
 		keepaliveTimeout.Store(int64(message.Payload.Session.KeepaliveTimeoutSeconds))
 		log.Printf("EVENTSUB: connected, session %s", message.Payload.Session.ID)
 
-		subscribeAll(connCtx, tokens, message.Payload.Session.ID, webhookURLs)
+		// a token refresh uses ctx: if it needs a new authorization, the device code flow
+		// must survive this connection, which twitch closes after 10 seconds without subscription
+		subscribeAll(connCtx, ctx, tokens, message.Payload.Session.ID, webhookURLs)
 	})
 
 	// Notification Message from Websocketserver
@@ -155,21 +161,13 @@ func connectEventSub(ctx context.Context, tokens *TokenManager, sender *DiscordS
 		}
 	})
 
-	// Channel Moderation Event Message from Websocketserver
-	client.OnEventChannelModerate(func(message twitch.EventChannelModerate) {
-		defer func() {
-			if r := recover(); r != nil {
-				log.Printf("ERROR: could not handle %s event: %v", message.Action, r)
-			}
-		}()
-
-		webhookURL, ok := webhookURLs[message.BroadcasterUserId]
-		if !ok {
-			log.Printf("ERROR: no discord webhook for channel %s (%s)", message.BroadcasterUserLogin, message.BroadcasterUserId)
-			return
+	// Channel Moderation Event Message from Websocketserver.
+	// The raw event callback runs synchronously in the read loop of the client, the typed
+	// callbacks (OnEventChannelModerate) run in their own goroutines and could swap events.
+	client.OnRawEvent(func(event string, metadata twitch.MessageMetadata, sub twitch.PayloadSubscription) {
+		if sub.Type == twitch.SubChannelModerate {
+			handleModerate(event, metadata, webhookURLs, sender)
 		}
-		log.Printf("EVENT: %s in %s by %s", message.Action, message.BroadcasterUserLogin, message.ModeratorUserLogin)
-		sender.Enqueue(webhookURL, buildEmbed(message))
 	})
 
 	// Watchdog: twitch sends a keepalive at least every keepalive_timeout_seconds
@@ -204,16 +202,51 @@ func connectEventSub(ctx context.Context, tokens *TokenManager, sender *DiscordS
 	return err
 }
 
-// Subscribe channel.moderate for all channels, a failing channel does not stop the others
-func subscribeAll(ctx context.Context, tokens *TokenManager, sessionID string, webhookURLs map[string]string) {
+// Build the embed for a channel.moderate event and queue it for the channels webhook.
+// Must not block, it runs in the read loop of the eventsub client.
+func handleModerate(event string, metadata twitch.MessageMetadata, webhookURLs map[string]string, sender *DiscordSender) {
+	var message twitch.EventChannelModerate
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("ERROR: could not handle %s event: %v", message.Action, r)
+		}
+	}()
+
+	if err := json.Unmarshal([]byte(event), &message); err != nil {
+		log.Printf("ERROR: could not parse %s event: %v", twitch.SubChannelModerate, err)
+		return
+	}
+	webhookURL, ok := webhookURLs[message.BroadcasterUserId]
+	if !ok {
+		log.Printf("ERROR: no discord webhook for channel %s (%s)", message.BroadcasterUserLogin, message.BroadcasterUserId)
+		return
+	}
+	log.Printf("EVENT: %s in %s by %s", message.Action, message.BroadcasterUserLogin, message.ModeratorUserLogin)
+
+	embed := buildEmbed(message)
+	if !metadata.MessageTimestamp.IsZero() {
+		embed.SetTimestamp(metadata.MessageTimestamp)
+	}
+	sender.Enqueue(webhookURL, embed)
+}
+
+// Subscribe channel.moderate for all channels, a failing channel does not stop the others.
+// connCtx ends with the websocket connection, authCtx is used for a token refresh.
+func subscribeAll(connCtx, authCtx context.Context, tokens *TokenManager, sessionID string, webhookURLs map[string]string) {
 	for broadcaster := range webhookURLs {
-		err := subscribe(ctx, tokens, sessionID, broadcaster)
-		if err != nil && strings.Contains(err.Error(), "401") {
+		token := tokens.AccessToken()
+		err := subscribe(connCtx, tokens, token, sessionID, broadcaster)
+		if isUnauthorized(err) {
 			log.Printf("EVENTSUB: subscribe unauthorized, refreshing token")
-			if errRefresh := tokens.Refresh(ctx); errRefresh != nil {
+			// only one refresh, even if several channels or connections got the 401
+			if errRefresh := tokens.RefreshIfStale(authCtx, token); errRefresh != nil {
 				log.Printf("AUTH ERROR: %v", errRefresh)
 			}
-			err = subscribe(ctx, tokens, sessionID, broadcaster)
+			if connCtx.Err() != nil {
+				// connection is gone, the next connection subscribes with the new token
+				return
+			}
+			err = subscribe(connCtx, tokens, tokens.AccessToken(), sessionID, broadcaster)
 		}
 		if err != nil {
 			log.Printf("EVENTSUB ERROR: could not subscribe for channel %s: %v", broadcaster, err)
@@ -223,16 +256,21 @@ func subscribeAll(ctx context.Context, tokens *TokenManager, sessionID string, w
 	}
 }
 
-func subscribe(ctx context.Context, tokens *TokenManager, sessionID string, broadcaster string) error {
-	_, err := twitch.SubscribeEventWithContext(ctx, twitch.SubscribeRequest{
+func subscribe(ctx context.Context, tokens *TokenManager, accessToken string, sessionID string, broadcaster string) error {
+	_, err := twitch.SubscribeEventUrlWithContext(ctx, twitch.SubscribeRequest{
 		SessionID:   sessionID,
 		ClientID:    tokens.clientID,
-		AccessToken: tokens.AccessToken(),
+		AccessToken: accessToken,
 		Event:       twitch.SubChannelModerate,
 		Condition: map[string]string{
 			"broadcaster_user_id": broadcaster,
 			"moderator_user_id":   tokens.UserID(),
 		},
-	})
+	}, twitchSubscribeURL)
 	return err
+}
+
+// The library reports a failed subscription as "could not subscribe to event: <status>: <body>"
+func isUnauthorized(err error) bool {
+	return err != nil && strings.Contains(err.Error(), ": 401 Unauthorized")
 }

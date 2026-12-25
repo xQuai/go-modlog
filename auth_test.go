@@ -20,6 +20,7 @@ type fakeTwitch struct {
 	refreshes            atomic.Int32
 	validToken           atomic.Value // string
 	refreshValid         bool
+	subscriptions        atomic.Int32 // accepted eventsub subscriptions
 }
 
 func (f *fakeTwitch) handler() http.Handler {
@@ -57,6 +58,16 @@ func (f *fakeTwitch) handler() http.Handler {
 		}
 		json.NewEncoder(w).Encode(validateResponse{Login: "mod", UserID: "42", ExpiresIn: 14000})
 	})
+	mux.HandleFunc("/subscriptions", func(w http.ResponseWriter, r *http.Request) {
+		if valid, _ := f.validToken.Load().(string); r.Header.Get("Authorization") != "Bearer "+valid {
+			w.WriteHeader(http.StatusUnauthorized)
+			w.Write([]byte(`{"error":"Unauthorized","status":401,"message":"Invalid OAuth token"}`))
+			return
+		}
+		f.subscriptions.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+		w.Write([]byte(`{"data":[],"total":1}`))
+	})
 	return mux
 }
 
@@ -64,9 +75,12 @@ func setupFakeTwitch(t *testing.T, f *fakeTwitch) string {
 	srv := httptest.NewServer(f.handler())
 	t.Cleanup(srv.Close)
 
-	oldDevice, oldToken, oldValidate := twitchDeviceURL, twitchTokenURL, twitchValidateURL
+	oldDevice, oldToken, oldValidate, oldSubscribe := twitchDeviceURL, twitchTokenURL, twitchValidateURL, twitchSubscribeURL
 	twitchDeviceURL, twitchTokenURL, twitchValidateURL = srv.URL+"/device", srv.URL+"/token", srv.URL+"/validate"
-	t.Cleanup(func() { twitchDeviceURL, twitchTokenURL, twitchValidateURL = oldDevice, oldToken, oldValidate })
+	twitchSubscribeURL = srv.URL + "/subscriptions"
+	t.Cleanup(func() {
+		twitchDeviceURL, twitchTokenURL, twitchValidateURL, twitchSubscribeURL = oldDevice, oldToken, oldValidate, oldSubscribe
+	})
 
 	return filepath.Join(t.TempDir(), "token.json")
 }
