@@ -6,8 +6,8 @@ toolchain go1.27.2
 
 require (
 	github.com/joeyak/go-twitch-eventsub/v3 v3.0.1
-	github.com/nil-go/konf v1.5.0
-	github.com/nil-go/konf/provider/file v1.5.0
+	github.com/nil-go/konf v1.5.1
+	github.com/nil-go/konf/provider/file v1.5.1
 	github.com/typical-developers/discord-webhooks-go v1.0.3
 	gopkg.in/yaml.v3 v3.0.1
 )
